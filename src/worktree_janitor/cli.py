@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 
 from . import __version__
 from .core import (
+    GitError,
+    has_ignored_files,
     claim as core_claim,
     claim_status,
     heartbeat as core_heartbeat,
@@ -38,6 +41,9 @@ def _status_table(repo: str, stale_after: float, as_json: bool) -> int:
                 "merged": merged,
                 "main": wt.is_main,
                 "locked": wt.locked,
+                "locked_reason": wt.locked_reason,
+                "prunable": wt.prunable,
+                "ignored": has_ignored_files(wt),
             }
         )
     if as_json:
@@ -61,31 +67,39 @@ def _status_table(repo: str, stale_after: float, as_json: bool) -> int:
     return 0
 
 
-def _prune(repo: str, dry_run: bool, yes: bool, include_unclaimed: bool,
-           stale_after: float) -> int:
+def _positive(value):
+    try:
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            raise ValueError()
+        return number
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be finite and positive")
+
+
+def _prune(repo, dry_run, yes, include_unclaimed, stale_after,
+           include_ignored=False, allow_unmerged=False, as_json=False):
     effective_dry_run = dry_run or not yes
-    report = core_prune(
-        repo=repo,
-        dry_run=effective_dry_run,
-        include_unclaimed=include_unclaimed,
-        stale_after_minutes=stale_after,
-    )
-    if effective_dry_run:
-        print("DRY RUN -- nothing removed.")
-    for p in report["planned"]:
-        print(f"{'would remove' if effective_dry_run else 'removed'}: {p}")
-    for p in report["skipped_dirty"]:
-        print(f"SKIPPED (uncommitted changes, left alone): {p}", file=sys.stderr)
-    for p in report["skipped_active"]:
-        print(f"skipped (still claimed / unclaimed): {p}", file=sys.stderr)
-    for p in report["skipped_locked"]:
-        print(f"skipped (locked): {p}", file=sys.stderr)
-    for e in report["errors"]:
-        print(f"ERROR: {e}", file=sys.stderr)
+    report = core_prune(repo=repo, dry_run=effective_dry_run,
+                        include_unclaimed=include_unclaimed, stale_after_minutes=stale_after,
+                        include_ignored=include_ignored, allow_unmerged=allow_unmerged)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        if effective_dry_run:
+            print("DRY RUN -- nothing removed.")
+        for path in report["planned"] if effective_dry_run else report["removed"]:
+            print("{}: {}".format("would remove" if effective_dry_run else "removed", path))
+        for key in report:
+            if key.startswith("skipped_"):
+                for path in report[key]:
+                    print("skipped ({}): {}".format(key[8:].replace("_", " "), path), file=sys.stderr)
+        for error in report["errors"]:
+            print("ERROR: {}".format(error), file=sys.stderr)
     return 1 if report["errors"] else 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="wtj",
         description="Janitor for git worktrees left behind by dead agent sessions.",
@@ -93,12 +107,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--repo", default=".",
                     help="Path inside the repo to operate on (default: cwd).")
-    ap.add_argument("--stale-after", type=float, default=30.0,
+    ap.add_argument("--stale-after", type=_positive, default=30.0,
                     help="Minutes after which a heartbeat-less claim is dead "
                          "(default: 30).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="List worktrees with claim status.")
+    p_list.add_argument("--stale-after", type=_positive, default=argparse.SUPPRESS)
     p_list.add_argument("--json", action="store_true",
                         help="Machine-readable output.")
 
@@ -106,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     p_claim.add_argument("path", help="Worktree path to claim.")
     p_claim.add_argument("--session-id", default=None,
                          help="Session id (default: current PID as string).")
+    p_claim.add_argument("--pid", type=int)
+    p_claim.add_argument("--force", action="store_true")
     p_claim.add_argument("--note", default="", help="Free-text note.")
 
     p_release = sub.add_parser("release", help="Release a worktree claim.")
@@ -115,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
     p_hb.add_argument("path", help="Worktree path.")
 
     p_prune = sub.add_parser("prune", help="Remove dead-claim worktrees.")
+    p_prune.add_argument("--stale-after", type=_positive, default=argparse.SUPPRESS)
+    p_prune.add_argument("--include-ignored", action="store_true")
+    p_prune.add_argument("--allow-unmerged", action="store_true")
+    p_prune.add_argument("--json", action="store_true")
     p_prune.add_argument("--dry-run", action="store_true",
                          help="Show what would be removed, remove nothing.")
     p_prune.add_argument("--yes", action="store_true",
@@ -127,9 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         return _status_table(args.repo, args.stale_after, args.json)
     if args.cmd == "claim":
-        sid = args.session_id or f"pid:{os.getpid()}"
-        data = core_claim(args.path, sid, note=args.note)
-        print(f"claimed {os.path.realpath(args.path)} for session {data['session_id']}")
+        sid = args.session_id if args.session_id is not None else f"pid:{os.getpid()}"
+        data = core_claim(args.path, sid, note=args.note, pid=args.pid, record_pid=args.pid is not None, force=args.force)
+        print(f"claimed {os.path.realpath(args.path)} for session {data['session_id']} ({'pid-based' if data['pid'] else 'heartbeat-based'})")
         return 0
     if args.cmd == "release":
         if core_release(args.path):
@@ -144,8 +165,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "prune":
         return _prune(args.repo, args.dry_run, args.yes,
-                      args.include_unclaimed, args.stale_after)
+                      args.include_unclaimed, args.stale_after, args.include_ignored,
+                      args.allow_unmerged, args.json)
     return 2
+
+
+def main(argv=None):
+    try:
+        return _main(argv)
+    except (GitError, OSError, ValueError) as exc:
+        print("error: {}".format(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
